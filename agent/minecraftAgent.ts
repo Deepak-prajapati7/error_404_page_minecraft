@@ -1,6 +1,6 @@
 // Realistic shader-lit Minecraft cave 404 scene with:
 // - Window movement inertia/slosh & pendulum physics (lanterns + water + particles)
-// - Ultra-realistic translucent shader water with caustics, depth color, & swinging reflections
+// - Water with true planar reflections, depth-based refraction/absorption, caustics & lantern glints
 // - Authentic Minecraft stone & deepslate ores
 // - Single-loop FPS cap (30/45/60), background tab pause, auto-settling physics, & adaptive quality
 
@@ -81,42 +81,59 @@ const FLOOR = -3.0;
 const CEIL = 4.2;
 const PLATFORM_TOP = -1.85;
 
+// ---- Smoothness tuning ----
+const PHYSICS_STEP = 1 / 120;
+// Wave simulation grid covering the 19 x 16 lake
+const WAVE_NX = 128;
+const WAVE_NZ = 108;
+const WAVE_SPEED = 0.028; // travel speed of waves (keep below 0.4)
+const WAVE_DECAY = 0.998; // closer to 1 = waves last longer
+const WAVE_SLOSH = 0.01; // wave size from moving the window
+const WAVE_DROP = 0.085; // wave size from clicks and the mouse
+const WATER_STIFFNESS = 6.0; // higher = water answers movement sooner (was 1.45)
+const WATER_DAMPING = 0.9; // higher = water calms down sooner (was 0.32)
+const WATER_PUSH = 2.0; // wave strength, raised to match the stiffer water
+const WATER_Y = -2.38; // height of the lake surface
+// Lantern speed: 1 = old speed, lower = slower. Swing distance stays the same.
+const LANTERN_TEMPO = 0.3;
+// How gently a push (window move, drag, click) reaches a lantern. Lower = softer.
+const LANTERN_EASE = 2.2;
+
 // ---- Shaders ----
 
-const WATER_VERT = /* glsl */ `
+const WATER_COMMON = /* glsl */ `
 uniform float uTime;
 uniform float uSloshX;
 uniform float uSloshZ;
-uniform float uSloshEnergy;
-uniform float uBounce;
-uniform float uWetness;
-uniform vec4 uRipples[4];
-varying vec3 vWorld;
+uniform float uWaveActivity;
+uniform sampler2D uWave;
 
-float wHeight(vec2 p, float t) {
-  float idle = 0.024 * sin(p.x * 2.1 + t * 1.35)
-             + 0.020 * sin(p.y * 2.7 - t * 1.18)
-             + 0.012 * sin((p.x - p.y) * 4.2 + t * 1.85);
-  // Physical slosh tilt + slow traveling roll wave from window inertia
-  float tilt = clamp(p.x * uSloshX * 0.11 + p.y * uSloshZ * 0.065, -0.32, 0.32);
-  float sloshWave = uSloshEnergy * 0.085 * sin(p.x * 1.15 - uSloshX * 1.9 + t * 2.6);
-  float bounceWave = uBounce * 0.055 * cos(length(p - vec2(-1.5, 0.8)) * 1.75 - t * 3.8);
-
-  float rip = 0.0;
-  for (int i = 0; i < 4; i++) {
-    vec4 r = uRipples[i];
-    if (r.w > 0.001) {
-      float d = length(p - r.xy);
-      float env = exp(-d * 0.72) * exp(-r.z * 1.35) * r.w * uWetness;
-      rip += env * 0.052 * sin(d * 7.5 - r.z * 12.5);
-    }
-  }
-  return idle + tilt + sloshWave + bounceWave + rip;
+float waveSim(vec2 p) {
+  return texture2D(uWave, (p - vec2(-12.0, -6.5)) / vec2(19.0, 16.0)).r;
 }
+// Slow, low swell that stays alive even when the wave simulation is calm
+float swell(vec2 p, float t) {
+  return (0.008 * sin(dot(p, vec2(1.3, 0.6)) + t * 0.55)
+        + 0.006 * sin(dot(p, vec2(-0.7, 1.9)) - t * 0.47)
+        + 0.003 * sin(dot(p, vec2(2.4, -2.1)) + t * 0.71)) * (0.55 + 0.45 * uWaveActivity);
+}
+float surfaceHeight(vec2 p, float t) {
+  float rawTilt = p.x * uSloshX * 0.012 + p.y * uSloshZ * 0.008;
+  float tilt = rawTilt / sqrt(1.0 + (rawTilt * rawTilt) / (0.08 * 0.08));
+  return swell(p, t) + tilt + waveSim(p);
+}
+`;
+
+const WATER_VERT = /* glsl */ `
+${WATER_COMMON}
+uniform mat4 uReflectMatrix;
+varying vec3 vWorld;
+varying vec4 vReflectCoord;
 
 void main() {
   vec4 wp = modelMatrix * vec4(position, 1.0);
-  wp.y += wHeight(wp.xz, uTime);
+  vReflectCoord = uReflectMatrix * wp;
+  wp.y += surfaceHeight(wp.xz, uTime);
   vWorld = wp.xyz;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
@@ -124,22 +141,25 @@ void main() {
 
 const WATER_FRAG = /* glsl */ `
 precision highp float;
-uniform float uTime;
+${WATER_COMMON}
 uniform vec3 uCam;
-uniform float uSloshX;
 uniform float uSloshEnergy;
 uniform float uWetness;
 uniform vec2 uPointerWake;
-uniform vec4 uRipples[4];
 uniform vec3 uLanternPos[4];
+uniform float uUseRT;
+uniform sampler2D uRefract;
+uniform sampler2D uDepth;
+uniform sampler2D uReflect;
+uniform vec2 uResolution;
+uniform mat4 uInvViewProj;
 varying vec3 vWorld;
+varying vec4 vReflectCoord;
 
-float band(float x, float c, float w) {
-  float d = (x - c) / w;
-  return exp(-d * d);
-}
 float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
 }
 float noise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
@@ -150,189 +170,135 @@ float noise(vec2 p) {
     f.y
   );
 }
-float fbm(vec2 p) {
-  return 0.55 * noise(p) + 0.3 * noise(p * 2.1 + 3.7) + 0.15 * noise(p * 4.3 - 1.9);
+// Value noise slope (analytic derivative), for soft irregular ripples
+vec2 noiseSlope(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  float a = hash(i), b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0)), d = hash(i + vec2(1.0, 1.0));
+  return du * (vec2(b - a, c - a) + (a - b - c + d) * u.yx);
 }
-float wHeight(vec2 p, float t) {
-  float base = 0.024 * sin(p.x * 2.1 + t * 1.35)
-             + 0.020 * sin(p.y * 2.7 - t * 1.18)
-             + 0.012 * sin((p.x - p.y) * 4.2 + t * 1.85)
-             + 0.010 * fbm(p * 3.4 + vec2(t * 0.38, -t * 0.28));
-  float slosh = uSloshEnergy * 0.068 * sin(p.x * 1.2 - uSloshX * 1.9 + t * 2.6);
-  float rip = 0.0;
-  for (int i = 0; i < 4; i++) {
-    vec4 r = uRipples[i];
-    if (r.w > 0.001) {
-      float d = length(p - r.xy);
-      float env = exp(-d * 0.72) * exp(-r.z * 1.35) * r.w * uWetness;
-      rip += env * 0.048 * sin(d * 7.5 - r.z * 12.5);
-    }
-  }
-  return base + slosh + rip;
-}
-float shimmer(float z, float t, float k) {
-  return 0.52 + 0.48 * sin(z * 6.0 + t * 2.4 + k * 1.9);
+vec2 rippleSlope(vec2 p, float t) {
+  // Fade fine detail with distance so the far water does not sparkle
+  float px = max(length(fwidth(p)), 0.001);
+  vec2 s = noiseSlope(p * 1.4 + vec2(t * 0.11, -t * 0.07)) * 0.045;
+  s += noiseSlope(p * 3.1 + vec2(-t * 0.13, t * 0.17) + 7.3) * 0.028;
+  s += noiseSlope(p * 6.7 + vec2(t * 0.23, t * 0.19) + 19.1) * 0.015 * clamp(1.6 - px * 9.0, 0.0, 1.0);
+  s += noiseSlope(p * 13.0 + vec2(-t * 0.31, -t * 0.22) + 41.7) * 0.007 * clamp(1.4 - px * 16.0, 0.0, 1.0);
+  return s;
 }
 float caustic(vec2 p, float t) {
-  vec2 uv1 = p * 1.9 + vec2(t * 0.2, -t * 0.15);
-  vec2 uv2 = p * 2.3 - vec2(t * 0.17, t * 0.22);
-  float c1 = abs(sin(uv1.x * 2.4 + noise(uv1 * 2.0) * 2.4));
-  float c2 = abs(cos(uv2.y * 2.4 + noise(uv2 * 2.0) * 2.4));
-  return pow(max(0.0, 1.0 - min(c1, c2)), 3.2);
+  vec2 q = p * 2.4 + 0.45 * vec2(noise(p * 1.7 + t * 0.12), noise(p * 1.7 - t * 0.1 + 5.0));
+  float a = 1.0 - abs(noise(q + vec2(t * 0.16, t * 0.09)) * 2.0 - 1.0);
+  float b = 1.0 - abs(noise(q * 1.3 - vec2(t * 0.11, t * 0.15) + 9.0) * 2.0 - 1.0);
+  return pow(a * b, 5.0);
+}
+vec3 worldFromDepth(vec2 uv) {
+  float d = texture2D(uDepth, uv).x;
+  vec4 w = uInvViewProj * vec4(vec3(uv, d) * 2.0 - 1.0, 1.0);
+  return w.xyz / w.w;
+}
+// GGX highlight from one light
+float glint(vec3 n, vec3 v, vec3 l, float rough) {
+  vec3 h = normalize(l + v);
+  float a2 = rough * rough * rough * rough;
+  float nh = max(dot(n, h), 0.0);
+  float d = nh * nh * (a2 - 1.0) + 1.0;
+  float f = 0.02 + 0.98 * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+  return a2 / (3.14159 * d * d) * f * max(dot(n, l), 0.0);
 }
 
 void main() {
   vec2 p = vWorld.xz;
   float t = uTime;
-  float e = 0.085;
-  float hx = wHeight(p + vec2(e, 0.0), t) - wHeight(p - vec2(e, 0.0), t);
-  float hz = wHeight(p + vec2(0.0, e), t) - wHeight(p - vec2(0.0, e), t);
-  vec3 n = normalize(vec3(-hx / (2.0 * e) * (1.85 + uSloshEnergy * 0.9), 1.0, -hz / (2.0 * e) * (1.85 + uSloshEnergy * 0.9)));
+
+  float e = 0.12;
+  vec2 slope = vec2(
+    surfaceHeight(p + vec2(e, 0.0), t) - surfaceHeight(p - vec2(e, 0.0), t),
+    surfaceHeight(p + vec2(0.0, e), t) - surfaceHeight(p - vec2(0.0, e), t)
+  ) / (2.0 * e) * (2.4 + uSloshEnergy * 0.6);
+  slope += rippleSlope(p, t) * (0.55 + 0.45 * uWaveActivity);
+  vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
+
   vec3 v = normalize(uCam - vWorld);
-  float fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.1);
-  float wob = sin(p.y * 3.8 + t * 1.8) * 0.18 + (fbm(p * 2.4 + vec2(t * 0.28, -t * 0.2)) - 0.5) * (0.62 + uSloshEnergy * 0.55);
+  float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
 
-  // Depth-based water coloring (lighter aqua near right ledge & left bank, deep dark teal in basin)
-  float shallowR = smoothstep(3.2, 0.4, abs(p.x - 2.35) + max(0.0, p.y - 0.5) * 0.35);
-  float shallowL = smoothstep(2.6, 0.2, length(p - vec2(-5.4, 1.9)));
-  float shallow = clamp(max(shallowR, shallowL), 0.0, 1.0);
+  vec3 scatter = vec3(0.004, 0.030, 0.042);
+  vec3 col;
+  float alpha = 1.0;
 
-  vec3 deepC = vec3(0.008, 0.022, 0.038);
-  vec3 shallowC = vec3(0.024, 0.095, 0.122);
-  float wave = sin(p.x * 3.1 + p.y * 2.2 + t * 1.4) * 0.5 + 0.5;
-  vec3 col = mix(deepC, shallowC, clamp(shallow * 0.72 + wave * 0.12 + fres * 0.38, 0.0, 1.0));
+  if (uUseRT > 0.5) {
+    vec2 uv = gl_FragCoord.xy / uResolution;
+    float under0 = max(0.0, vWorld.y - worldFromDepth(uv).y);
 
-  // Soft shoreline foam & ambient rock-water blend to eliminate dark edges
-  float shoreR = smoothstep(2.15, 2.65, p.x) * smoothstep(-1.5, 1.5, p.y);
-  col += vec3(0.055, 0.14, 0.17) * shoreR * 0.65;
+    // Refraction: bend the view of the lake bed, more where it is deeper
+    vec2 ruv = uv + n.xz * 0.045 * clamp(under0 * 1.6, 0.0, 1.0);
+    vec3 bed = worldFromDepth(ruv);
+    if (bed.y > vWorld.y - 0.01) { ruv = uv; bed = worldFromDepth(uv); }
+    float under = max(0.0, vWorld.y - bed.y);
+    float path = min(distance(vWorld, bed), 6.0);
 
-  // Underwater animated caustics
-  float caust = caustic(p + n.xz * 0.35, t);
-  col += vec3(0.045, 0.16, 0.2) * caust * (0.28 + shallow * 0.65);
+    vec3 refr = texture2D(uRefract, ruv).rgb;
+    float c = caustic(bed.xz + n.xz * 0.35, t) * smoothstep(0.02, 0.18, under) * exp(-under * 1.1);
+    refr = refr * (1.0 + c * 3.5) + vec3(0.02, 0.09, 0.11) * c;
 
-  // Dynamic swinging lantern reflections
-  float l0 = band(p.x, uLanternPos[0].x + wob * 0.36, 0.3) * shimmer(p.y, t, 0.0);
-  float l1 = band(p.x, uLanternPos[1].x + wob * 0.4, 0.34) * shimmer(p.y, t, 1.3);
-  float l2 = band(p.x, uLanternPos[2].x + wob * 0.4, 0.35) * shimmer(p.y, t, 2.7);
-  float l3 = band(p.x, uLanternPos[3].x + wob * 0.36, 0.3) * shimmer(p.y, t, 4.1);
-  col += vec3(0.22, 0.88, 1.15) * l0 * 0.42 * (0.35 + fres);
-  col += vec3(1.18, 0.58, 0.16) * (l1 + l2 + l3 * 0.7) * 0.44 * (0.35 + fres);
+    // Beer-Lambert: red fades first, leaving a blue-green depth
+    vec3 trans = exp(-vec3(1.25, 0.48, 0.36) * path);
+    vec3 body = refr * trans + scatter * (1.0 - exp(-path * 0.8));
 
-  // Glow berry golden reflections
-  float gb1 = band(p.x, -3.5 + wob * 0.35, 0.2) * shimmer(p.y, t, 5.2);
-  float gb2 = band(p.x, -0.5 + wob * 0.35, 0.2) * shimmer(p.y, t, 6.4);
-  col += vec3(0.95, 0.68, 0.22) * (gb1 + gb2) * 0.22 * (0.35 + fres);
+    // Real mirrored scene, smeared vertically by the ripples
+    vec2 muv = vReflectCoord.xy / vReflectCoord.w + vec2(n.x * 0.055, n.z * 0.085);
+    float smear = 0.0025 + length(n.xz) * 0.018;
+    vec3 refl = texture2D(uReflect, muv).rgb * 0.4
+              + (texture2D(uReflect, muv + vec2(0.0, smear)).rgb
+               + texture2D(uReflect, muv - vec2(0.0, smear)).rgb) * 0.2
+              + (texture2D(uReflect, muv + vec2(0.0, smear * 2.4)).rgb
+               + texture2D(uReflect, muv - vec2(0.0, smear * 2.4)).rgb) * 0.1;
 
-  // Vivid purple amethyst cove reflection
-  float ameth = band(p.x, -3.6 + wob * 0.55, 1.3) * smoothstep(4.5, -4.5, p.y);
-  col += vec3(0.68, 0.18, 1.1) * ameth * (0.34 + fres * 0.65) * (0.78 + 0.22 * shimmer(p.y, t, 3.0));
+    col = mix(body, refl, clamp(fres * 1.5 + 0.035, 0.0, 1.0));
 
-  // Waterfall plunge foam, frothy ripples & cyan-white reflection
-  float fallX = band(p.x, -5.0 + wob * 0.45, 0.72);
-  float fallDist = length(p - vec2(-5.0, -3.55));
-  float fallFoam = exp(-pow(fallDist / 1.05, 2.0)) * (0.72 + 0.28 * fbm(p * 4.5 - vec2(0.0, t * 2.2)));
-  float plungeRipple = exp(-fallDist * 0.55) * (0.5 + 0.5 * sin(fallDist * 6.5 - t * 5.2));
-  col += vec3(0.68, 0.9, 1.12) * fallFoam * (0.82 + uSloshEnergy * 0.25);
-  col += vec3(0.32, 0.62, 0.88) * (fallX * (0.55 + 0.45 * sin(p.y * 9.0 - t * 6.5)) * 0.32 + plungeRipple * 0.16) * (0.4 + fres);
-
-  // Interactive mouse wake + multi-ripple highlights (smoothly dries after inactivity)
-  float wakeDist = length(p - uPointerWake);
-  float wakeGlow = exp(-wakeDist * 0.85) * 0.18 * uWetness;
-  col += vec3(0.25, 0.58, 0.72) * wakeGlow;
-
-  float rWave = 0.0;
-  for (int i = 0; i < 4; i++) {
-    vec4 r = uRipples[i];
-    if (r.w > 0.001) {
-      float rd = length(p - r.xy);
-      rWave += exp(-rd * 0.72) * exp(-r.z * 1.4) * r.w * uWetness * max(0.0, sin(rd * 7.5 - r.z * 12.5));
-    }
+    // Thin broken foam line where water meets rock
+    float edge = 1.0 - smoothstep(0.0, 0.09, under0);
+    float foam = edge * smoothstep(0.3, 0.9, noise(p * 9.0 + vec2(t * 0.25, -t * 0.18)));
+    col += vec3(0.04, 0.07, 0.085) * foam;
+    // Soft blend into the shoreline
+    col = mix(texture2D(uRefract, uv).rgb, col, smoothstep(0.0, 0.025, under0));
+  } else {
+    // Low quality: no extra render passes
+    col = mix(vec3(0.006, 0.026, 0.044), vec3(0.04, 0.075, 0.11), fres);
+    alpha = clamp(mix(0.6, 0.96, fres * 1.6), 0.0, 0.96);
   }
-  col += vec3(0.45, 0.78, 0.94) * rWave * 0.42;
 
-  // Sunlit cave opening sky sheen
-  col += vec3(0.12, 0.16, 0.22) * fres * smoothstep(3.0, -6.0, p.x);
+  // Sharp glints from the swinging lanterns
+  vec3 lanternCols[4];
+  lanternCols[0] = vec3(0.20, 0.85, 1.10);
+  lanternCols[1] = vec3(1.20, 0.60, 0.18);
+  lanternCols[2] = vec3(1.20, 0.55, 0.14);
+  lanternCols[3] = vec3(1.20, 0.60, 0.18);
+  for (int i = 0; i < 4; i++) {
+    vec3 toL = uLanternPos[i] - vWorld;
+    float fall = 1.0 / (1.0 + dot(toL, toL) * 0.035);
+    vec3 l = normalize(toL);
+    col += lanternCols[i] * min(glint(n, v, l, 0.16), 6.0) * fall * 1.6;
+    col += lanternCols[i] * pow(max(dot(n, normalize(l + v)), 0.0), 24.0) * fall * 0.018;
+  }
 
-  // Fine water glints
-  float sp = pow(max(0.0, noise(p * 11.0 + vec2(-t * 0.4, t * 0.3))), 18.0) * (1.4 + uSloshEnergy * 1.1);
-  col += vec3(0.7, 0.85, 1.0) * sp * (0.25 + fres);
+  // Daylight from the cave opening, and purple spill from the geode
+  vec3 sunL = normalize(vec3(-5.5, 3.2, -4.5) - vWorld);
+  col += vec3(1.0, 0.93, 0.80) * min(glint(n, v, sunL, 0.12), 5.0) * 0.9;
+  vec3 gemL = vec3(-3.1, -1.5, -3.8) - vWorld;
+  col += vec3(0.45, 0.12, 0.85) * glint(n, v, normalize(gemL), 0.3) / (1.0 + dot(gemL, gemL) * 0.25);
 
-  float alpha = mix(0.78, 0.97, fres + (1.0 - shallow) * 0.14) + fallFoam * 0.08;
-  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
-}
-`;
+  // Mouse wake and light on wave crests
+  col += vec3(0.08, 0.2, 0.26) * exp(-length(p - uPointerWake) * 1.2) * 0.12 * uWetness;
+  float wave = waveSim(p);
+  col *= 1.0 - min(0.3, max(0.0, -wave) * 1.4);
+  col += vec3(0.08, 0.2, 0.26) * max(0.0, wave) * 1.1;
 
-const FALL_VERT = /* glsl */ `
-uniform float uTime;
-varying vec2 vUv;
-varying float vCurve;
-void main() {
-  vUv = uv;
-  vec3 pos = position;
-  float y = 1.0 - uv.y; // 0 = top lip, 1 = bottom plunge
-  // Parabolic forward water arc over the rock lip + subtle organic surface ripple
-  float arc = pow(y, 1.45) * 0.42;
-  float ripple = 0.028 * sin(y * 12.0 - uTime * 5.2 + uv.x * 8.0);
-  pos.z += arc + ripple;
-  vCurve = y;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
-}
-`;
-
-const FALL_FRAG = /* glsl */ `
-precision highp float;
-uniform float uTime;
-uniform float uSpeed;
-uniform float uDepthLayer;
-varying vec2 vUv;
-varying float vCurve;
-
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-    f.y
-  );
-}
-float fbm(vec2 p) {
-  return 0.55 * noise(p) + 0.3 * noise(p * 2.05 + 4.1) + 0.15 * noise(p * 4.2 - 1.7);
-}
-
-void main() {
-  vec2 uv = vUv;
-  float y = 1.0 - uv.y;
-
-  // Multi-scale vertical aerated water streams with organic lateral sway
-  float sway = sin(y * 5.0 - uTime * 2.4 + uv.x * 4.0) * 0.035;
-  float s1 = fbm(vec2((uv.x + sway) * 9.5, y * 4.2 - uTime * uSpeed * 0.68));
-  float s2 = fbm(vec2((uv.x - sway * 0.6) * 20.0 + 2.7, y * 8.8 - uTime * uSpeed * 1.05));
-  float streams = smoothstep(0.26, 0.84, s1 * 0.6 + s2 * 0.4);
-
-  // Cresting whitewater foam at top lip & dense aerated splash foam at base
-  float lipFoam = smoothstep(0.24, 0.0, y) * (0.55 + 0.45 * s2);
-  float baseFoam = smoothstep(0.62, 1.0, y) * (0.65 + 0.35 * s1);
-  float mistBreak = smoothstep(0.18, 0.85, s2) * 0.25;
-
-  // Organic feathered side edges (no straight vertical cut lines)
-  float edgeNoise = (s1 - 0.5) * 0.16;
-  float edge = smoothstep(0.02, 0.22, uv.x + edgeNoise) * smoothstep(0.98, 0.78, uv.x + edgeNoise);
-  float vFade = smoothstep(0.0, 0.05, y) * smoothstep(1.0, 0.9, y);
-
-  // Sunlit top-left rim light + deep cool aquatic body
-  vec3 deepWater = vec3(0.16, 0.44, 0.70);
-  vec3 sunlitWater = vec3(0.45, 0.76, 0.96);
-  vec3 foamColor = vec3(0.95, 1.02, 1.12);
-
-  float sunMask = smoothstep(0.85, 0.15, uv.x) * smoothstep(0.9, 0.1, y);
-  vec3 waterCol = mix(deepWater, sunlitWater, sunMask * 0.65 + streams * 0.35);
-  float foamAmt = clamp(streams * 0.62 + lipFoam * 0.72 + baseFoam * 0.82 + mistBreak, 0.0, 1.0);
-  vec3 colr = mix(waterCol, foamColor, foamAmt);
-
-  float alpha = (0.36 + 0.48 * streams + lipFoam * 0.3 + baseFoam * 0.28) * edge * vFade * uDepthLayer;
-  gl_FragColor = vec4(colr, clamp(alpha, 0.0, 0.92));
+  gl_FragColor = vec4(col, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -394,10 +360,20 @@ type LanternRig = {
   anchor: THREE.Vector3;
   chainLen: number;
   omega: number;
+  damp: number;
+  breezeFreqZ: number;
+  breezeFreqX: number;
+  breezeFreqY: number;
+  inertiaScale: number;
   angleX: number;
   angleZ: number;
   velX: number;
   velZ: number;
+  // Pushes waiting to be eased into the velocity (two stages, so force never jumps)
+  kickX: number;
+  kickZ: number;
+  easeX: number;
+  easeZ: number;
   baseIntensity: number;
   phase: number;
 };
@@ -430,16 +406,20 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   camera.position.copy(CAM_POS);
   camera.lookAt(CAM_LOOK);
 
-  // Post-processing HDR composer
+  // Post-processing HDR composer (zero MSAA stall on HalfFloat RT + half-res bloom for locked 60 FPS)
   const initW = canvas.clientWidth || window.innerWidth || 1280;
   const initH = canvas.clientHeight || window.innerHeight || 720;
   const rt = new THREE.WebGLRenderTarget(initW, initH, {
     type: THREE.HalfFloatType,
-    samples: 4,
   });
   const composer = new EffectComposer(renderer, rt);
   const renderPass = new RenderPass(scene, camera);
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(initW, initH), 0.24, 0.42, 0.96);
+  const bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(Math.max(1, initW >> 1), Math.max(1, initH >> 1)),
+    0.24,
+    0.42,
+    0.96,
+  );
   const outputPass = new OutputPass();
   composer.addPass(renderPass);
   composer.addPass(bloomPass);
@@ -559,28 +539,20 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     }
   }
 
-  const FALL_SHELVES: [string, number, number, number, number?][] = [
-    ["bedrock0", -5.5, 0.45, -5.25, 0.9],
-    ["bedrock1", -4.5, 0.45, -5.25, 0.9],
-    ["mossSide1", -5.5, -1.5, -4.45, 0.9],
-    ["bedrock0", -4.5, -1.5, -4.45, 0.9],
-    ["moss0", -6.5, -2.55, -3.7, 0.9],
-    ["bedrock1", -3.5, -2.6, -4.2, 0.85],
-  ];
-  for (const [k, x, y, z, sy] of FALL_SHELVES) {
-    put(k, x, y, z, sy ? { sy } : {});
-  }
-
   for (let cx = -10.5; cx <= 5.5; cx += 1) {
     for (let cz = -5.5; cz <= 7.5; cz += 1) {
-      if (cx >= 2.5 && cz >= 0.5) {
-        const h = cx >= 3.5 || cz >= 1.5 ? 1.15 : 0.72;
+      if (cx >= 3.5 && cz >= 0.5) {
+        const h = 1.15;
         const t = weighted([["moss", 46], ["stone", 30], ["mossSide", 16], ["gravel", 8]]);
         const key =
           t === "moss" ? variant("moss", 3) :
           t === "stone" ? variant("stone", 3) :
           t === "mossSide" ? variant("mossSide", 2) : "gravel0";
         put(key, cx, FLOOR + h / 2, cz, { sy: h });
+      } else if (cx >= 2.5 && cz >= 0.5) {
+        // Submerged shallow step transitioning into the raised platform
+        const h = 0.52;
+        put(variant("moss", 3), cx, FLOOR + h / 2, cz, { sy: h });
       } else {
         const t = weighted([["deep", 36], ["moss", 30], ["gravel", 20], ["stone", 14]]);
         const key =
@@ -593,18 +565,15 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   }
 
   const BANKS: [string, number, number, number, Partial<Cell>][] = [
-    ["mossSide0", -6.5, -2.65, 1.5, { sy: 0.7 }],
-    ["moss0", -5.8, -2.72, 2.5, { sy: 0.56 }],
-    ["stone1", -4.8, -2.78, 2.1, { sy: 0.44 }],
-    ["mossSide1", -1.6, -2.72, 0.2, { sy: 0.56 }],
-    ["stone2", -0.6, -2.76, -0.4, { sy: 0.48 }],
-    ["moss0", 1.5, -2.68, -0.8, { sy: 0.64 }],
-    ["mossSide0", 2.4, -2.55, -0.5, { sy: 0.9 }],
-    ["stone0", 1.9, -2.74, 1.8, { sy: 0.52 }],
+    ["mossSide0", -6.5, -2.55, 1.5, { sy: 0.9 }],
+    ["moss0", -5.8, -2.62, 2.5, { sy: 0.76 }],
+    ["mossSide1", -1.6, -2.6, 0.2, { sy: 0.8 }],
+    ["stone2", -0.6, -2.64, -0.4, { sy: 0.72 }],
+    ["moss0", 2.4, -2.55, -0.5, { sy: 0.9 }],
     ["mossSide1", 2.6, -2.58, 2.6, { sy: 0.84 }],
-    ["moss0", 3.5, -2.52, -1.6, { sy: 0.96 }],
-    ["deep1", 4.5, -2.48, -2.5, { sy: 1.04 }],
-    ["mossSide0", 4.5, -2.52, -0.4, { sy: 0.96 }],
+    ["moss0", 3.5, -2.42, -1.6, { sy: 1.16 }],
+    ["deep1", 4.5, -2.38, -2.5, { sy: 1.24 }],
+    ["mossSide0", 4.5, -2.42, -0.4, { sy: 1.16 }],
   ];
   for (const [k, x, y, z, extra] of BANKS) put(k, x, y, z, extra);
 
@@ -971,19 +940,35 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     body.add(pl);
 
     lanternShaderPos.push(new THREE.Vector3(x, y, z));
+    const omegaTable = [2.45, 1.92, 2.78, 2.18];
+    const dampTable = [0.24, 0.18, 0.29, 0.21];
+    const freqZTable = [0.53, 0.67, 0.81, 0.61];
+    const freqXTable = [0.43, 0.57, 0.49, 0.69];
+    const freqYTable = [0.31, 0.41, 0.37, 0.47];
+    const inertiaTable = [0.85, 1.15, 0.72, 1.05];
+
     lanternRigs.push({
       pivot,
       body,
       light: pl,
       anchor: new THREE.Vector3(x, anchorY, z),
       chainLen: chainLen + 0.34,
-      omega: Math.sqrt(7.5 / (chainLen + 0.34)),
+      omega: omegaTable[idx % omegaTable.length] * LANTERN_TEMPO,
+      damp: dampTable[idx % dampTable.length] * LANTERN_TEMPO,
+      breezeFreqZ: freqZTable[idx % freqZTable.length] * LANTERN_TEMPO,
+      breezeFreqX: freqXTable[idx % freqXTable.length] * LANTERN_TEMPO,
+      breezeFreqY: freqYTable[idx % freqYTable.length] * LANTERN_TEMPO,
+      inertiaScale: inertiaTable[idx % inertiaTable.length],
       angleX: 0,
       angleZ: 0,
-      velX: 0,
-      velZ: 0,
+      velX: Math.cos(idx * 2.3) * 0.09 * LANTERN_TEMPO,
+      velZ: Math.sin(idx * 1.9) * 0.13 * LANTERN_TEMPO,
+      kickX: 0,
+      kickZ: 0,
+      easeX: 0,
+      easeZ: 0,
       baseIntensity: kind === "soul" ? 14.5 : 16.0,
-      phase: idx * 1.9,
+      phase: idx * 2.37,
     });
   }
 
@@ -1065,98 +1050,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   }
   addInstances(boxGeo, leafMat, bushCells, true, true);
 
-  // ---- Stepped 3-Tier Curved Cascading Waterfall + Falling Droplets & Mist ----
-  const fallMats: THREE.ShaderMaterial[] = [];
-  const makeFallTier = (w: number, h: number, x: number, y: number, z: number, rx: number, speed: number) => {
-    const geo = new THREE.PlaneGeometry(w, h, 14, 24);
-    const matFront = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uSpeed: { value: speed }, uDepthLayer: { value: 1.0 } },
-      vertexShader: FALL_VERT,
-      fragmentShader: FALL_FRAG,
-      transparent: true,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const front = new THREE.Mesh(geo, matFront);
-    front.position.set(x, y, z);
-    front.rotation.x = rx;
-    front.renderOrder = 3;
-    scene.add(front);
-    fallMats.push(matFront);
-
-    // Secondary slightly recessed veil for volumetric depth
-    const matBack = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uSpeed: { value: speed * 0.84 }, uDepthLayer: { value: 0.52 } },
-      vertexShader: FALL_VERT,
-      fragmentShader: FALL_FRAG,
-      transparent: true,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const back = new THREE.Mesh(geo, matBack);
-    back.position.set(x, y - 0.04, z - 0.14);
-    back.rotation.x = rx * 0.85;
-    back.renderOrder = 2;
-    scene.add(back);
-    fallMats.push(matBack);
-  };
-  makeFallTier(1.38, 2.7, -5.0, 2.15, -5.42, 0.06, 4.0);
-  makeFallTier(1.48, 2.45, -5.0, -0.05, -4.62, 0.08, 4.5);
-  makeFallTier(1.6, 2.25, -5.0, -1.98, -3.82, 0.1, 5.0);
-
-  // Continuous falling waterfall droplets & plunge spray
-  const FALL_DROP_N = 56;
-  const fallDropPos = new Float32Array(FALL_DROP_N * 3);
-  const fallDrops = Array.from({ length: FALL_DROP_N }, (_, i) => ({
-    x: -5.0 + (rnd() - 0.5) * 1.15,
-    y: 3.1 - (i / FALL_DROP_N) * 6.0,
-    z: -5.2 + rnd() * 1.8,
-    vx: (rnd() - 0.5) * 0.35,
-    vy: -(2.4 + rnd() * 2.2),
-    vz: 0.35 + rnd() * 0.65,
-    tier: i % 3,
-  }));
-  const fallDropGeo = new THREE.BufferGeometry();
-  fallDropGeo.setAttribute("position", new THREE.BufferAttribute(fallDropPos, 3));
-  const fallDropMat = new THREE.PointsMaterial({
-    color: 0xdff4ff,
-    size: 0.11,
-    map: glowTex,
-    transparent: true,
-    opacity: 0.78,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-  const fallDropPoints = new THREE.Points(fallDropGeo, fallDropMat);
-  fallDropPoints.frustumCulled = false;
-  fallDropPoints.renderOrder = 4;
-  scene.add(fallDropPoints);
-
-  const MIST_N = 36;
-  const mistPos = new Float32Array(MIST_N * 3);
-  const mistData = Array.from({ length: MIST_N }, (_, i) => ({
-    x: -5.0 + ((i % 9) - 4) * 0.24 + (rnd() - 0.5) * 0.22,
-    y: -2.88 + rnd() * 0.68,
-    z: -3.45 + (rnd() - 0.5) * 0.7,
-    phase: rnd() * 6.28,
-    speed: 0.65 + rnd() * 0.75,
-  }));
-  const mistGeo = new THREE.BufferGeometry();
-  mistGeo.setAttribute("position", new THREE.BufferAttribute(mistPos, 3));
-  const mistMat = new THREE.PointsMaterial({
-    color: 0xdcf2ff,
-    size: 0.48,
-    map: glowTex,
-    transparent: true,
-    opacity: 0.36,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-  const mistPoints = new THREE.Points(mistGeo, mistMat);
-  mistPoints.frustumCulled = false;
-  mistPoints.renderOrder = 4;
-  scene.add(mistPoints);
-
+  // ---- Sunlit Cave Opening & God Rays ----
   const opening = new THREE.Mesh(
     new THREE.PlaneGeometry(4.0, 3.2),
     new THREE.MeshBasicMaterial({
@@ -1218,15 +1112,86 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   }
   addInstances(boxGeo, sunnyLeafMat, sunnyCells, false, false);
 
-  const ripples = [
-    new THREE.Vector4(0, 0, 10, 0),
-    new THREE.Vector4(0, 0, 10, 0),
-    new THREE.Vector4(0, 0, 10, 0),
-    new THREE.Vector4(0, 0, 10, 0),
-  ];
-  let rippleIdx = 0;
+  let waveCur = new Float32Array(WAVE_NX * WAVE_NZ);
+  let wavePrev = new Float32Array(WAVE_NX * WAVE_NZ);
+  const waveData = new Uint16Array(WAVE_NX * WAVE_NZ);
+  const waveTex = new THREE.DataTexture(waveData, WAVE_NX, WAVE_NZ, THREE.RedFormat, THREE.HalfFloatType);
+  waveTex.minFilter = THREE.LinearFilter;
+  waveTex.magFilter = THREE.LinearFilter;
+  waveTex.needsUpdate = true;
+  let waveClock = 0;
+  const cellX = (i: number) => -12 + ((i + 0.5) * 19) / WAVE_NX;
+  const cellZ = (j: number) => -6.5 + ((j + 0.5) * 16) / WAVE_NZ;
+
+  // Where a window push lifts or lowers the water: opposite sides of the pool, broken up unevenly
+  const bump = (v: number, c: number) => Math.exp(-((v - c) * (v - c)) / 0.8);
+  const sloshShapeX = new Float32Array(WAVE_NX * WAVE_NZ);
+  const sloshShapeZ = new Float32Array(WAVE_NX * WAVE_NZ);
+  for (let j = 0; j < WAVE_NZ; j++) {
+    for (let i = 0; i < WAVE_NX; i++) {
+      const x = cellX(i);
+      const z = cellZ(j);
+      sloshShapeX[j * WAVE_NX + i] = (bump(x, -6.4) - bump(x, 1.9)) * (0.65 + 0.35 * Math.sin(z * 1.9 + Math.sin(z * 0.7) * 2));
+      sloshShapeZ[j * WAVE_NX + i] = (bump(z, -3.6) - bump(z, 4.2)) * (0.65 + 0.35 * Math.sin(x * 1.7 + Math.sin(x * 0.6) * 2));
+    }
+  }
+
+  // Changing velocity (not height) lets each disturbance grow smoothly instead of popping
+  const sloshWaves = (dx: number, dz: number) => {
+    if (dx === 0 && dz === 0) return;
+    for (let k = 0; k < wavePrev.length; k++) {
+      wavePrev[k] -= (sloshShapeX[k] * dx + sloshShapeZ[k] * dz) * WAVE_SLOSH;
+    }
+  };
+
+  const dropWave = (x: number, z: number, strength: number) => {
+    const ci = Math.round(((x + 12) / 19) * WAVE_NX - 0.5);
+    const cj = Math.round(((z + 6.5) / 16) * WAVE_NZ - 0.5);
+    for (let j = Math.max(0, cj - 5); j <= Math.min(WAVE_NZ - 1, cj + 5); j++) {
+      for (let i = Math.max(0, ci - 5); i <= Math.min(WAVE_NX - 1, ci + 5); i++) {
+        const d2 = (i - ci) * (i - ci) + (j - cj) * (j - cj);
+        wavePrev[j * WAVE_NX + i] += Math.exp(-d2 / 6) * strength * WAVE_DROP;
+      }
+    }
+  };
+
+  const stepWaves = (dt: number) => {
+    waveClock += dt;
+    while (waveClock >= PHYSICS_STEP) {
+      waveClock -= PHYSICS_STEP;
+      for (let j = 0; j < WAVE_NZ; j++) {
+        const row = j * WAVE_NX;
+        const up = j > 0 ? -WAVE_NX : 0;
+        const down = j < WAVE_NZ - 1 ? WAVE_NX : 0;
+        for (let i = 0; i < WAVE_NX; i++) {
+          const k = row + i;
+          const h = waveCur[k];
+          const lap =
+            waveCur[i > 0 ? k - 1 : k] + waveCur[i < WAVE_NX - 1 ? k + 1 : k] + waveCur[k + up] + waveCur[k + down] - 4 * h;
+          const next = (h + (h - wavePrev[k]) * WAVE_DECAY + WAVE_SPEED * lap) * 0.9995;
+          wavePrev[k] = Math.max(-0.45, Math.min(0.45, next));
+        }
+      }
+      const swap = waveCur;
+      waveCur = wavePrev;
+      wavePrev = swap;
+    }
+    // Blend the last two steps so motion stays even at any frame rate
+    const a = waveClock / PHYSICS_STEP;
+    for (let k = 0; k < waveData.length; k++) {
+      waveData[k] = THREE.DataUtils.toHalfFloat(wavePrev[k] + (waveCur[k] - wavePrev[k]) * a);
+    }
+    waveTex.needsUpdate = true;
+  };
 
   // ---- Interactive Shader Lake Water ----
+  // Refraction (scene + depth below the surface) and reflection (mirrored camera)
+  const refractRT = new THREE.WebGLRenderTarget(1, 1, {
+    type: THREE.HalfFloatType,
+    depthTexture: new THREE.DepthTexture(1, 1),
+  });
+  const reflectRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+  const reflectMatrix = new THREE.Matrix4();
   const waterMat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
@@ -1236,9 +1201,17 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       uSloshEnergy: { value: 0 },
       uBounce: { value: 0 },
       uWetness: { value: 1 },
+      uWaveActivity: { value: 1 },
       uPointerWake: { value: new THREE.Vector2(-2.0, 1.0) },
-      uRipples: { value: ripples },
+      uWave: { value: waveTex },
       uLanternPos: { value: lanternShaderPos },
+      uUseRT: { value: 1 },
+      uRefract: { value: refractRT.texture },
+      uDepth: { value: refractRT.depthTexture },
+      uReflect: { value: reflectRT.texture },
+      uResolution: { value: new THREE.Vector2(1, 1) },
+      uReflectMatrix: { value: reflectMatrix },
+      uInvViewProj: { value: new THREE.Matrix4() },
     },
     vertexShader: WATER_VERT,
     fragmentShader: WATER_FRAG,
@@ -1248,14 +1221,14 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
-  const lake = new THREE.Mesh(new THREE.PlaneGeometry(18, 15, 80, 68), waterMat);
+  const lake = new THREE.Mesh(new THREE.PlaneGeometry(19, 16, WAVE_NX, WAVE_NZ), waterMat);
   lake.rotation.x = -Math.PI / 2;
-  lake.position.set(-2.5, -2.92, 1.5);
+  lake.position.set(-2.5, WATER_Y, 1.5);
   lake.renderOrder = 2;
   scene.add(lake);
 
   // ---- Water Splash Droplets (triggered on strong slosh or click) ----
-  const SPLASH_N = 28;
+  const SPLASH_N = 72;
   const splashPos = new Float32Array(SPLASH_N * 3);
   for (let i = 0; i < SPLASH_N; i++) splashPos[i * 3 + 1] = -100;
   const splashGeo = new THREE.BufferGeometry();
@@ -1282,7 +1255,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     for (const s of splashData) {
       if (s.life > 0) continue;
       if (made >= count) break;
-      s.p.set(x + (rnd() - 0.5) * 1.4, -2.85, z + (rnd() - 0.5) * 1.4);
+      s.p.set(x + (rnd() - 0.5) * 1.4, -2.3, z + (rnd() - 0.5) * 1.4);
       s.v.set((rnd() - 0.5) * 2.1, 1.1 + rnd() * 1.8, (rnd() - 0.5) * 2.1);
       s.life = 0.4 + rnd() * 0.35;
       made++;
@@ -1296,7 +1269,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
         s.life -= dt;
         s.v.y -= 6.5 * dt;
         s.p.addScaledVector(s.v, dt);
-        if (s.life <= 0 || s.p.y < -3.0) {
+        if (s.life <= 0 || s.p.y < -2.42) {
           s.life = 0;
           s.p.set(0, -100, 0);
         }
@@ -1648,8 +1621,18 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   // ---- Window Movement Physics & Interactive Water Ripples ----
   let prevWinX = typeof window !== "undefined" ? window.screenX : 0;
   let prevWinY = typeof window !== "undefined" ? window.screenY : 0;
+  // Critically damped spring that follows the window, so its velocity never jumps
+  let winTargetX = 0;
+  let winTargetY = 0;
+  let winFollowX = 0;
+  let winFollowY = 0;
   let smoothWinVx = 0;
   let smoothWinVy = 0;
+  const WIN_SPRING = 16;
+  // Drag / impulse energy waiting to be fed into the physics over several frames
+  let pendingX = 0;
+  let pendingY = 0;
+  let pendingZ = 0;
 
   let sloshX = 0;
   let sloshZ = 0;
@@ -1657,40 +1640,93 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   let sloshVelZ = 0;
   let bounceY = 0;
   let bounceVelY = 0;
+  let gpuSloshX = 0;
+  let gpuSloshZ = 0;
+  let gpuSloshEnergy = 0;
+  let gpuBounce = 0;
   let physicsSettled = true;
   let lastSplashAt = -10;
   let lastWaterActivityAt = 0;
   let waterWetness = 0;
+  let waveActivity = 1;
   const wakeTarget = new THREE.Vector2(-2.0, 1.0);
   const wakeCur = new THREE.Vector2(-2.0, 1.0);
 
   const triggerWaterRipple = (wx: number, wz: number, strength = 1.0) => {
-    ripples[rippleIdx].set(wx, wz, 0.01, Math.min(1.5, Math.max(0.25, strength)));
-    rippleIdx = (rippleIdx + 1) % 4;
+    dropWave(wx, wz, Math.min(1.5, Math.max(0.25, strength)));
     wakeTarget.set(wx, wz);
     lastWaterActivityAt = elapsed;
     physicsSettled = false;
   };
 
   const injectPhysicsImpulse = (ix: number, iy: number, iz = 0) => {
-    const cx = Math.max(-7, Math.min(7, ix));
-    const cy = Math.max(-7, Math.min(7, iy));
-    const cz = Math.max(-7, Math.min(7, iz));
-    // Inertia: moving window left (ix < 0) pushes water & lanterns smoothly right (+X)
-    sloshVelX += -cx * 0.24;
-    sloshVelZ += -cz * 0.16;
-    bounceVelY += cy * 0.2;
-
-    for (let i = 0; i < lanternRigs.length; i++) {
-      const L = lanternRigs[i];
-      L.velZ += -cx * (0.15 + i * 0.02);
-      L.velX += cy * 0.09 - cz * 0.12;
-    }
+    pendingX += Math.max(-7, Math.min(7, ix));
+    pendingY += Math.max(-7, Math.min(7, iy));
+    pendingZ += Math.max(-7, Math.min(7, iz));
     lastWaterActivityAt = elapsed;
     physicsSettled = false;
   };
 
+  const releaseImpulses = (dt: number) => {
+    const k = 1 - Math.exp(-dt * 9);
+    const cx = pendingX * k;
+    const cy = pendingY * k;
+    const cz = pendingZ * k;
+    pendingX -= cx;
+    pendingY -= cy;
+    pendingZ -= cz;
+    // Inertia: moving window left (ix < 0) pushes water & lanterns smoothly right (+X)
+    sloshWaves(-cx * 0.24 * WATER_PUSH, -cz * 0.16 * WATER_PUSH + cy * 0.1 * WATER_PUSH);
+    sloshVelX += -cx * 0.24 * WATER_PUSH;
+    sloshVelZ += -cz * 0.16 * WATER_PUSH;
+    bounceVelY += cy * 0.2 * WATER_PUSH;
+
+    for (let i = 0; i < lanternRigs.length; i++) {
+      const L = lanternRigs[i];
+      L.kickZ += -cx * (0.14 * L.inertiaScale) * LANTERN_TEMPO;
+      L.kickX += (cy * 0.08 - cz * 0.11) * L.inertiaScale * LANTERN_TEMPO;
+    }
+  };
+
+  // Small equal sub-steps keep the pendulums fluid even when frame times vary
+  const swingLanterns = (dt: number, t: number) => {
+    const steps = Math.max(1, Math.ceil(dt / PHYSICS_STEP));
+    const h = dt / steps;
+    const drive = LANTERN_TEMPO * LANTERN_TEMPO; // breeze force matched to the slower swing
+    for (let i = 0; i < lanternRigs.length; i++) {
+      const L = lanternRigs[i];
+      const w2 = L.omega * L.omega;
+      for (let s = 0; s < steps; s++) {
+        const st = t - dt + (s + 1) * h;
+        const k = 1 - Math.exp(-h * LANTERN_EASE);
+        const inZ = L.kickZ * k;
+        const inX = L.kickX * k;
+        L.kickZ -= inZ;
+        L.kickX -= inX;
+        L.easeZ += inZ;
+        L.easeX += inX;
+        const outZ = L.easeZ * k;
+        const outX = L.easeX * k;
+        L.easeZ -= outZ;
+        L.easeX -= outX;
+        L.velZ += outZ;
+        L.velX += outX;
+        // Soft speed limit: extra drag that builds up gradually on fast swings
+        L.velZ /= 1 + h * 6 * Math.max(0, Math.abs(L.velZ) - 1.6 * LANTERN_TEMPO);
+        L.velX /= 1 + h * 6 * Math.max(0, Math.abs(L.velX) - 1.2 * LANTERN_TEMPO);
+        const torqueZ = 0.22 * Math.sin(st * L.breezeFreqZ + L.phase) + 0.08 * Math.sin(st * (L.breezeFreqZ * 1.63) + L.phase * 1.7);
+        const torqueX = 0.12 * Math.cos(st * L.breezeFreqX + L.phase * 1.3);
+        L.velZ += (-w2 * L.angleZ - L.damp * L.velZ + torqueZ * drive) * h;
+        L.velX += (-w2 * L.angleX - L.damp * L.velX + torqueX * drive) * h;
+        L.angleZ += L.velZ * h;
+        L.angleX += L.velX * h;
+      }
+    }
+  };
+
   const stepEnvironmentPhysics = (dt: number, t: number) => {
+    releaseImpulses(dt);
+
     // 1. Poll browser window position & low-pass filter velocity for buttery-smooth inertia
     if (typeof window !== "undefined") {
       const wx = window.screenX;
@@ -1700,106 +1736,115 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       prevWinX = wx;
       prevWinY = wy;
 
-      const rawVx = Math.abs(dx) < 320 ? dx / Math.max(0.008, dt) : 0;
-      const rawVy = Math.abs(dy) < 320 ? dy / Math.max(0.008, dt) : 0;
-      const alpha = 1 - Math.exp(-dt * 9.5);
-      const nextVx = smoothWinVx + (rawVx - smoothWinVx) * alpha;
-      const nextVy = smoothWinVy + (rawVy - smoothWinVy) * alpha;
-      const dvx = nextVx - smoothWinVx;
-      const dvy = nextVy - smoothWinVy;
-      smoothWinVx = nextVx;
-      smoothWinVy = nextVy;
+      const clampedDx = Math.max(-240, Math.min(240, dx));
+      const clampedDy = Math.max(-240, Math.min(240, dy));
+      winTargetX += clampedDx;
+      winTargetY += clampedDy;
+      const steps = Math.max(1, Math.ceil(dt / PHYSICS_STEP));
+      const h = dt / steps;
+      for (let s = 0; s < steps; s++) {
+        smoothWinVx += (WIN_SPRING * WIN_SPRING * (winTargetX - winFollowX) - 2 * WIN_SPRING * smoothWinVx) * h;
+        smoothWinVy += (WIN_SPRING * WIN_SPRING * (winTargetY - winFollowY) - 2 * WIN_SPRING * smoothWinVy) * h;
+        winFollowX += smoothWinVx * h;
+        winFollowY += smoothWinVy * h;
+      }
 
-      if (Math.hypot(smoothWinVx, smoothWinVy) > 8 || Math.hypot(dvx, dvy) > 6) {
-        // Continuous smooth force proportional to filtered window velocity & acceleration
-        const fx = Math.max(-6, Math.min(6, smoothWinVx * 0.0045 + dvx * 0.0032));
-        const fy = Math.max(-6, Math.min(6, smoothWinVy * 0.0045 + dvy * 0.0032));
-        sloshVelX += -fx * dt * 8.5;
-        bounceVelY += fy * dt * 7.0;
+      if (Math.hypot(smoothWinVx, smoothWinVy) > 5) {
+        // Desynchronized impulses: water gets slow heavy roll, each lantern gets its own independent inertia
+        const fx = Math.max(-9.0, Math.min(9.0, smoothWinVx * 0.005));
+        const fy = Math.max(-9.0, Math.min(9.0, smoothWinVy * 0.005));
+        sloshWaves(-fx * dt * 8.2 * WATER_PUSH, fy * dt * 6.8 * WATER_PUSH);
+        sloshVelX += -fx * dt * 8.2 * WATER_PUSH;
+        bounceVelY += fy * dt * 6.8 * WATER_PUSH;
         for (let i = 0; i < lanternRigs.length; i++) {
           const L = lanternRigs[i];
-          L.velZ += -fx * dt * (5.2 + i * 0.55);
-          L.velX += fy * dt * 3.0;
+          L.kickZ += -fx * dt * (4.4 * L.inertiaScale) * LANTERN_TEMPO;
+          L.kickX += fy * dt * (2.6 * L.inertiaScale) * LANTERN_TEMPO;
+          L.kickZ = Math.max(-1.8 * LANTERN_TEMPO, Math.min(1.8 * LANTERN_TEMPO, L.kickZ));
+          L.kickX = Math.max(-1.4 * LANTERN_TEMPO, Math.min(1.4 * LANTERN_TEMPO, L.kickX));
         }
         lastWaterActivityAt = t;
         physicsSettled = false;
 
-        if (Math.hypot(dx, dy) > 16 && t - lastSplashAt > 0.24) {
+        if (Math.hypot(clampedDx, clampedDy) > 14 && t - lastSplashAt > 0.22) {
           lastSplashAt = t;
-          const rx = dx > 0 ? -2.2 : 0.6;
-          spawnSplashes(rx, 1.0, 5);
+          const rx = clampedDx > 0 ? -2.2 : 0.6;
+          spawnSplashes(rx, 1.0, 16);
           triggerWaterRipple(rx, 1.1, 0.9);
         }
       }
     }
 
-    // 2. Smoothly advance multi-ripple ring buffer & 3.5-5s inactivity dry-out
-    for (let i = 0; i < 4; i++) {
-      if (ripples[i].w > 0.001) {
-        ripples[i].z += dt;
-        if (ripples[i].z > 3.6) ripples[i].w = 0;
-      }
-    }
+    // 2. Inactivity dry-out
     const idleFor = t - lastWaterActivityAt;
     const targetWet = idleFor < 3.2 ? 1.0 : Math.max(0, 1 - (idleFor - 3.2) / 1.6);
     waterWetness += (targetWet - waterWetness) * Math.min(1, dt * (targetWet > waterWetness ? 6.0 : 2.8));
     waterMat.uniforms.uWetness.value = waterWetness;
 
-    wakeCur.lerp(wakeTarget, Math.min(1, dt * 6.5));
+    // Waves slowly, gradually decelerate to near-silent glassy stillness when window stops
+    const targetWaveAct = idleFor < 1.2 ? 1.0 : Math.max(0.0, 1.0 - (idleFor - 1.2) / 5.5);
+    waveActivity += (targetWaveAct - waveActivity) * Math.min(1, dt * (targetWaveAct > waveActivity ? 3.5 : 0.52));
+    waterMat.uniforms.uWaveActivity.value = waveActivity;
+
+    wakeCur.lerp(wakeTarget, Math.min(1, dt * 5.0));
     waterMat.uniforms.uPointerWake.value.copy(wakeCur);
 
-    // 3. Slow, weighty water spring-damper slosh & bounce
+    // 3. Slow, heavy water slosh (slows down gradually and becomes silent, out of sync with lanterns)
     if (!physicsSettled) {
-      const kWater = 4.2;
-      const cWater = 1.35;
-      const ax = -kWater * sloshX - cWater * sloshVelX;
-      const az = -kWater * sloshZ - cWater * sloshVelZ;
-      const ay = -5.5 * bounceY - 1.55 * bounceVelY;
+      const kWater = WATER_STIFFNESS;
+      const cWater = WATER_DAMPING;
+      const subDt = dt * 0.5;
+      for (let s = 0; s < 2; s++) {
+        const ax = -kWater * sloshX - cWater * sloshVelX;
+        const az = -kWater * sloshZ - cWater * sloshVelZ;
+        const ay = -kWater * bounceY - cWater * bounceVelY;
 
-      sloshVelX += ax * dt;
-      sloshVelZ += az * dt;
-      bounceVelY += ay * dt;
-      sloshX = Math.max(-3.0, Math.min(3.0, sloshX + sloshVelX * dt));
-      sloshZ = Math.max(-3.0, Math.min(3.0, sloshZ + sloshVelZ * dt));
-      bounceY = Math.max(-2.2, Math.min(2.2, bounceY + bounceVelY * dt));
+        sloshVelX += ax * subDt;
+        sloshVelZ += az * subDt;
+        bounceVelY += ay * subDt;
+        sloshX = Math.max(-5.5, Math.min(5.5, sloshX + sloshVelX * subDt));
+        sloshZ = Math.max(-4.5, Math.min(4.5, sloshZ + sloshVelZ * subDt));
+        bounceY = Math.max(-3.5, Math.min(3.5, bounceY + bounceVelY * subDt));
+      }
 
-      const energy = Math.min(1.4, Math.hypot(sloshX, sloshVelX * 0.45, bounceY * 0.5));
-      waterMat.uniforms.uSloshX.value = sloshX;
-      waterMat.uniforms.uSloshZ.value = sloshZ;
-      waterMat.uniforms.uSloshEnergy.value = energy;
-      waterMat.uniforms.uBounce.value = bounceY;
+      const rawEnergy = Math.min(2.2, Math.hypot(sloshX, sloshVelX / Math.sqrt(WATER_STIFFNESS)));
+      const gpuAlpha = 1 - Math.exp(-dt * 14);
+      const energyAlpha = 1 - Math.exp(-dt * 7);
+      gpuSloshX += (sloshX - gpuSloshX) * gpuAlpha;
+      gpuSloshZ += (sloshZ - gpuSloshZ) * gpuAlpha;
+      gpuBounce += (bounceY - gpuBounce) * gpuAlpha;
+      gpuSloshEnergy += (rawEnergy - gpuSloshEnergy) * energyAlpha;
 
-      // Slow, natural pendulum spring-damper step
+      waterMat.uniforms.uSloshX.value = gpuSloshX;
+      waterMat.uniforms.uSloshZ.value = gpuSloshZ;
+      waterMat.uniforms.uSloshEnergy.value = gpuSloshEnergy;
+      waterMat.uniforms.uBounce.value = gpuBounce;
+
+      // Independent per-lantern unified pendulum + breeze torque (zero velocity cancellation pause)
+      swingLanterns(dt, t);
       let maxLanternMotion = 0;
-      const lanternDamp = 0.55;
       for (let i = 0; i < lanternRigs.length; i++) {
         const L = lanternRigs[i];
-        const w2 = L.omega * L.omega;
-        const accZ = -w2 * L.angleZ - lanternDamp * L.velZ;
-        const accX = -w2 * L.angleX - lanternDamp * L.velX;
-        L.velZ += accZ * dt;
-        L.velX += accX * dt;
-        L.angleZ = Math.max(-0.48, Math.min(0.48, L.angleZ + L.velZ * dt));
-        L.angleX = Math.max(-0.48, Math.min(0.48, L.angleX + L.velX * dt));
         maxLanternMotion = Math.max(
           maxLanternMotion,
           Math.abs(L.angleZ),
           Math.abs(L.angleX),
           Math.abs(L.velZ) * 0.25,
           Math.abs(L.velX) * 0.25,
+          Math.abs(L.kickZ) + Math.abs(L.easeZ),
+          Math.abs(L.kickX) + Math.abs(L.easeX),
         );
       }
 
       if (
-        energy < 0.0008 &&
+        rawEnergy < 0.0008 &&
+        gpuSloshEnergy < 0.0008 &&
         Math.abs(sloshVelX) < 0.001 &&
         Math.abs(bounceVelY) < 0.001 &&
         maxLanternMotion < 0.0008
       ) {
         sloshX = sloshZ = sloshVelX = sloshVelZ = bounceY = bounceVelY = 0;
-        for (let i = 0; i < lanternRigs.length; i++) {
-          lanternRigs[i].angleX = lanternRigs[i].angleZ = lanternRigs[i].velX = lanternRigs[i].velZ = 0;
-        }
+        gpuSloshX = gpuSloshZ = gpuSloshEnergy = gpuBounce = 0;
         physicsSettled = true;
       }
     } else {
@@ -1807,16 +1852,19 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       waterMat.uniforms.uSloshZ.value = 0;
       waterMat.uniforms.uSloshEnergy.value = 0;
       waterMat.uniforms.uBounce.value = 0;
+
+      // Even when water is settled, lanterns keep swinging smoothly from unified breeze torque
+      swingLanterns(dt, t);
     }
 
-    // 4. Gentle continuous cave breeze + subtle float on every lantern (unique timing per lantern)
+    stepWaves(dt);
+
+    // 4. Apply smooth unified pendulum angles (no separate additive sine wave to cause pauses)
     for (let i = 0; i < lanternRigs.length; i++) {
       const L = lanternRigs[i];
-      const breezeZ = 0.028 * Math.sin(t * 0.62 + L.phase) + 0.014 * Math.sin(t * 1.13 + L.phase * 1.7);
-      const breezeX = 0.018 * Math.cos(t * 0.54 + L.phase * 1.3);
-      L.pivot.rotation.z = L.angleZ + breezeZ;
-      L.pivot.rotation.x = L.angleX + breezeX;
-      L.body.position.y = -(L.chainLen) + Math.sin(t * 1.15 + L.phase) * 0.014;
+      L.pivot.rotation.z = 0.65 * Math.tanh(L.angleZ / 0.65);
+      L.pivot.rotation.x = 0.52 * Math.tanh(L.angleX / 0.52);
+      L.pivot.rotation.y = 0.055 * Math.sin(t * L.breezeFreqY + L.phase * 1.4);
 
       tmpLanternWorld.set(0, -L.chainLen, 0).applyEuler(L.pivot.rotation).add(L.anchor);
       lanternShaderPos[i].copy(tmpLanternWorld);
@@ -1835,7 +1883,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   const raycaster = new THREE.Raycaster();
   const ptrNdc = new THREE.Vector2();
   const hitPt = new THREE.Vector3();
-  const waterPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 2.92);
+  const waterPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 2.38);
 
   const projectPointerToWater = (clientX: number, clientY: number): boolean => {
     const rect = canvas.getBoundingClientRect();
@@ -1867,7 +1915,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     }
 
     // Natural water splash & ripple trail when moving mouse across the window
-    if (speed > 2.5 && elapsed - lastMoveRippleAt > 0.1) {
+    if (speed > 2.5 && elapsed - lastMoveRippleAt > 0.15) {
       lastMoveRippleAt = elapsed;
       if (projectPointerToWater(e.clientX, e.clientY)) {
         triggerWaterRipple(hitPt.x, hitPt.z, Math.min(0.95, 0.28 + speed * 0.018));
@@ -1923,8 +1971,6 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       renderer.shadowMap.enabled = false;
       sunLight.castShadow = false;
       dust.visible = false;
-      mistPoints.visible = false;
-      fallDropPoints.visible = false;
       for (const r of rayMeshes) r.visible = false;
       renderer.setPixelRatio(Math.min(nativeDpr, 0.9));
     } else if (q === "balanced") {
@@ -1933,26 +1979,117 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       renderer.shadowMap.enabled = true;
       sunLight.castShadow = true;
       dust.visible = true;
-      mistPoints.visible = true;
-      fallDropPoints.visible = true;
       for (const r of rayMeshes) r.visible = true;
-      renderer.setPixelRatio(Math.min(nativeDpr, 1.5));
+      renderer.setPixelRatio(Math.min(nativeDpr, 1.25));
     } else {
       useBloom = true;
       bloomPass.strength = q === "ultra" ? 0.28 : 0.24;
       renderer.shadowMap.enabled = true;
       sunLight.castShadow = true;
       dust.visible = true;
-      mistPoints.visible = true;
-      fallDropPoints.visible = true;
       for (const r of rayMeshes) r.visible = true;
-      renderer.setPixelRatio(Math.min(nativeDpr, 2));
+      renderer.setPixelRatio(Math.min(nativeDpr, 1.75));
     }
     renderer.setSize(w, h, false);
     const dpr = renderer.getPixelRatio();
+
+    // Water render targets: off on "low", sharper on "high" and "ultra"
+    const useWaterRT = q !== "low";
+    waterMat.uniforms.uUseRT.value = useWaterRT ? 1 : 0;
+    if (waterMat.transparent === useWaterRT) {
+      waterMat.transparent = !useWaterRT;
+      waterMat.depthWrite = useWaterRT;
+      waterMat.needsUpdate = true;
+    }
+    renderer.shadowMap.autoUpdate = !useWaterRT;
+    const pw = Math.max(1, Math.floor(w * dpr));
+    const ph = Math.max(1, Math.floor(h * dpr));
+    const refractScale = q === "balanced" ? 0.75 : 1;
+    const reflectScale = q === "balanced" ? 0.45 : 0.65;
+    refractRT.setSize(Math.max(1, Math.floor(pw * refractScale)), Math.max(1, Math.floor(ph * refractScale)));
+    reflectRT.setSize(Math.max(1, Math.floor(pw * reflectScale)), Math.max(1, Math.floor(ph * reflectScale)));
+    waterMat.uniforms.uResolution.value.set(pw, ph);
+
     composer.setPixelRatio(dpr);
     composer.setSize(w, h);
-    bloomPass.setSize(w, h);
+    bloomPass.setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
+  };
+
+  // ---- Water reflection & refraction passes ----
+  const mirrorCam = new THREE.PerspectiveCamera();
+  const mirrorPoint = new THREE.Vector3(0, WATER_Y, 0);
+  const UP = new THREE.Vector3(0, 1, 0);
+  const mirrorPlane = new THREE.Plane();
+  const clipPlane = new THREE.Vector4();
+  const q4 = new THREE.Vector4();
+  const camWorld = new THREE.Vector3();
+  const lookTarget = new THREE.Vector3();
+  const camRot = new THREE.Matrix4();
+
+  const updateMirrorCamera = () => {
+    camera.updateMatrixWorld();
+    camWorld.setFromMatrixPosition(camera.matrixWorld);
+    camRot.extractRotation(camera.matrixWorld);
+
+    mirrorCam.position.subVectors(mirrorPoint, camWorld).reflect(UP).negate().add(mirrorPoint);
+    lookTarget.set(0, 0, -1).applyMatrix4(camRot).add(camWorld);
+    lookTarget.subVectors(mirrorPoint, lookTarget).reflect(UP).negate().add(mirrorPoint);
+    mirrorCam.up.set(0, 1, 0).applyMatrix4(camRot).reflect(UP);
+    mirrorCam.lookAt(lookTarget);
+    mirrorCam.updateMatrixWorld();
+    mirrorCam.projectionMatrix.copy(camera.projectionMatrix);
+
+    reflectMatrix
+      .set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)
+      .multiply(mirrorCam.projectionMatrix)
+      .multiply(mirrorCam.matrixWorldInverse);
+
+    // Oblique near plane: nothing below the surface appears in the reflection
+    mirrorPlane.setFromNormalAndCoplanarPoint(UP, mirrorPoint).applyMatrix4(mirrorCam.matrixWorldInverse);
+    clipPlane.set(mirrorPlane.normal.x, mirrorPlane.normal.y, mirrorPlane.normal.z, mirrorPlane.constant);
+    const m = mirrorCam.projectionMatrix.elements;
+    q4.set((Math.sign(clipPlane.x) + m[8]) / m[0], (Math.sign(clipPlane.y) + m[9]) / m[5], -1, (1 + m[10]) / m[14]);
+    clipPlane.multiplyScalar(2 / clipPlane.dot(q4));
+    m[2] = clipPlane.x;
+    m[6] = clipPlane.y;
+    m[10] = clipPlane.z + 1 - 0.003;
+    m[14] = clipPlane.w;
+  };
+
+  // Effects that sit above the water must not be baked into the refraction image
+  const overlayFx: THREE.Object3D[] = [...rayMeshes, dust, splashes, sparks];
+  scene.traverse((o) => {
+    if ((o as THREE.Sprite).isSprite) overlayFx.push(o);
+  });
+  const fxVisible: boolean[] = [];
+
+  const draw = () => {
+    if (waterMat.uniforms.uUseRT.value > 0.5) {
+      updateMirrorCamera();
+      waterMat.uniforms.uInvViewProj.value
+        .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        .invert();
+      lake.visible = false;
+      renderer.shadowMap.needsUpdate = true; // shadows are computed once per frame
+
+      renderer.setRenderTarget(reflectRT);
+      renderer.clear();
+      renderer.render(scene, mirrorCam);
+
+      for (let i = 0; i < overlayFx.length; i++) {
+        fxVisible[i] = overlayFx[i].visible;
+        overlayFx[i].visible = false;
+      }
+      renderer.setRenderTarget(refractRT);
+      renderer.clear();
+      renderer.render(scene, camera);
+      for (let i = 0; i < overlayFx.length; i++) overlayFx[i].visible = fxVisible[i];
+
+      lake.visible = true;
+      renderer.setRenderTarget(null);
+    }
+    if (useBloom) composer.render();
+    else renderer.render(scene, camera);
   };
 
   // ---- Mining Animation ----
@@ -1992,11 +2129,9 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
     camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(tanV));
     camera.aspect = aspect;
     camera.updateProjectionMatrix();
-    if (reduceMotion && !destroyed) {
-      if (useBloom) composer.render();
-      else renderer.render(scene, camera);
-    }
+    if (reduceMotion && !destroyed) draw();
   };
+  let destroyed = false;
   const ro = new ResizeObserver(resize);
   ro.observe(canvas);
   resize();
@@ -2007,7 +2142,6 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   let hitFlash = 0;
   let shake = 0;
   let prevPhase = 0;
-  let destroyed = false;
   let paused = typeof document !== "undefined" && document.hidden;
   let lastRenderMs = performance.now();
   let lastStepMs = lastRenderMs;
@@ -2058,46 +2192,10 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       oreGlowMats[i].emissiveIntensity = 1.0 + 0.22 * Math.sin(t * 1.7 + i * 1.3);
     }
 
-    // Water + waterfall + god rays + seamless mist
+    // Water + god rays
     waterMat.uniforms.uTime.value = t;
     waterMat.uniforms.uCam.value.copy(camera.position);
-    for (const fm of fallMats) fm.uniforms.uTime.value = t;
     for (const rm of rayMats) rm.uniforms.uTime.value = t;
-
-    if (mistPoints.visible) {
-      for (let i = 0; i < MIST_N; i++) {
-        const m = mistData[i];
-        const rise = 0.5 - 0.5 * Math.cos(t * m.speed * 1.4 + m.phase);
-        mistPos[i * 3] = m.x + Math.sin(t * m.speed + m.phase) * 0.24;
-        mistPos[i * 3 + 1] = m.y + rise * 0.62;
-        mistPos[i * 3 + 2] = m.z + Math.cos(t * m.speed + m.phase) * 0.2;
-      }
-      mistGeo.attributes.position.needsUpdate = true;
-    }
-
-    if (fallDropPoints.visible) {
-      for (let i = 0; i < FALL_DROP_N; i++) {
-        const d = fallDrops[i];
-        d.vy -= 5.8 * dt;
-        d.x += d.vx * dt;
-        d.y += d.vy * dt;
-        d.z += d.vz * dt;
-        if (d.y < -2.92) {
-          // Respawn smoothly at one of the 3 cascade lips
-          const tier = d.tier;
-          d.x = -5.0 + (Math.sin(t * 7.1 + i * 2.3) * 0.55);
-          d.y = tier === 0 ? 3.25 : tier === 1 ? 1.05 : -0.95;
-          d.z = tier === 0 ? -5.15 : tier === 1 ? -4.35 : -3.55;
-          d.vx = Math.cos(i * 1.7 + t) * 0.25;
-          d.vy = -(1.4 + (i % 5) * 0.35);
-          d.vz = 0.4 + (i % 4) * 0.14;
-        }
-        fallDropPos[i * 3] = d.x;
-        fallDropPos[i * 3 + 1] = d.y;
-        fallDropPos[i * 3 + 2] = d.z;
-      }
-      fallDropGeo.attributes.position.needsUpdate = true;
-    }
 
     // Particles
     updateChips(dt);
@@ -2121,17 +2219,18 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       CAM_LOOK.z,
     );
 
-    if (useBloom) composer.render();
-    else renderer.render(scene, camera);
+    draw();
   };
 
   const tick = (now: number) => {
     if (destroyed || paused) return;
     raf = requestAnimationFrame(tick);
 
-    // FPS cap enforcement (allow 1.5ms jitter margin for 60Hz vsync alignment)
-    const minInterval = 1000 / fpsCap - 1.5;
-    if (now - lastRenderMs < minInterval) return;
+    // Run natively at vsync for 60 FPS; only throttle for 30/45 FPS power-saving caps
+    if (fpsCap < 60) {
+      const minInterval = 1000 / fpsCap - 1.5;
+      if (now - lastRenderMs < minInterval) return;
+    }
 
     const rawMs = now - lastStepMs;
     lastRenderMs = now;
@@ -2250,6 +2349,10 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       glowTex.dispose();
       crackTex.dispose();
       sunTex.dispose();
+      waveTex.dispose();
+      refractRT.depthTexture?.dispose();
+      refractRT.dispose();
+      reflectRT.dispose();
       renderer.dispose();
     },
   };
