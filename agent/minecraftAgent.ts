@@ -227,11 +227,13 @@ void main() {
   float ameth = band(p.x, -3.6 + wob * 0.55, 1.3) * smoothstep(4.5, -4.5, p.y);
   col += vec3(0.68, 0.18, 1.1) * ameth * (0.34 + fres * 0.65) * (0.78 + 0.22 * shimmer(p.y, t, 3.0));
 
-  // Waterfall plunge foam & cyan-white reflection
-  float fallX = band(p.x, -5.0 + wob * 0.5, 0.65);
-  float fallFoam = fallX * exp(-pow((p.y + 3.45) / 0.95, 2.0));
-  col += vec3(0.55, 0.82, 1.08) * fallFoam * (0.75 + uSloshEnergy * 0.25);
-  col += vec3(0.28, 0.52, 0.78) * fallX * (0.55 + 0.45 * sin(p.y * 9.0 - t * 6.5)) * 0.32 * (0.4 + fres);
+  // Waterfall plunge foam, frothy ripples & cyan-white reflection
+  float fallX = band(p.x, -5.0 + wob * 0.45, 0.72);
+  float fallDist = length(p - vec2(-5.0, -3.55));
+  float fallFoam = exp(-pow(fallDist / 1.05, 2.0)) * (0.72 + 0.28 * fbm(p * 4.5 - vec2(0.0, t * 2.2)));
+  float plungeRipple = exp(-fallDist * 0.55) * (0.5 + 0.5 * sin(fallDist * 6.5 - t * 5.2));
+  col += vec3(0.68, 0.9, 1.12) * fallFoam * (0.82 + uSloshEnergy * 0.25);
+  col += vec3(0.32, 0.62, 0.88) * (fallX * (0.55 + 0.45 * sin(p.y * 9.0 - t * 6.5)) * 0.32 + plungeRipple * 0.16) * (0.4 + fres);
 
   // Interactive mouse wake + multi-ripple highlights (smoothly dries after inactivity)
   float wakeDist = length(p - uPointerWake);
@@ -261,10 +263,19 @@ void main() {
 `;
 
 const FALL_VERT = /* glsl */ `
+uniform float uTime;
 varying vec2 vUv;
+varying float vCurve;
 void main() {
   vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec3 pos = position;
+  float y = 1.0 - uv.y; // 0 = top lip, 1 = bottom plunge
+  // Parabolic forward water arc over the rock lip + subtle organic surface ripple
+  float arc = pow(y, 1.45) * 0.42;
+  float ripple = 0.028 * sin(y * 12.0 - uTime * 5.2 + uv.x * 8.0);
+  pos.z += arc + ripple;
+  vCurve = y;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }
 `;
 
@@ -272,7 +283,10 @@ const FALL_FRAG = /* glsl */ `
 precision highp float;
 uniform float uTime;
 uniform float uSpeed;
+uniform float uDepthLayer;
 varying vec2 vUv;
+varying float vCurve;
+
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
@@ -283,22 +297,42 @@ float noise(vec2 p) {
     f.y
   );
 }
+float fbm(vec2 p) {
+  return 0.55 * noise(p) + 0.3 * noise(p * 2.05 + 4.1) + 0.15 * noise(p * 4.2 - 1.7);
+}
+
 void main() {
   vec2 uv = vUv;
   float y = 1.0 - uv.y;
-  // Seamless continuous multi-layered downward flow (no discrete stepping/flicker)
-  float flow1 = noise(vec2(uv.x * 10.0, y * 5.2 - uTime * uSpeed * 0.72));
-  float flow2 = noise(vec2(uv.x * 18.0 + 3.1, y * 9.5 - uTime * uSpeed * 1.08));
-  float streak = smoothstep(0.32, 0.86, flow1 * 0.62 + flow2 * 0.38);
-  float foam = smoothstep(0.68, 1.0, y) + smoothstep(0.18, 0.0, y) * 0.62;
-  float shimmerWave = 0.75 + 0.25 * sin(y * 16.0 - uTime * uSpeed * 1.8 + uv.x * 7.0);
-  float edge = smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
-  float fade = smoothstep(0.0, 0.06, y) * smoothstep(1.0, 0.94, y);
-  vec3 base = vec3(0.22, 0.48, 0.74);
-  vec3 foamC = vec3(0.88, 0.97, 1.1);
-  vec3 colr = mix(base, foamC, clamp(streak * shimmerWave * 0.78 + foam * 0.58, 0.0, 1.0));
-  float a = (0.44 + 0.44 * streak * shimmerWave + foam * 0.24) * edge * fade;
-  gl_FragColor = vec4(colr, clamp(a, 0.0, 0.92));
+
+  // Multi-scale vertical aerated water streams with organic lateral sway
+  float sway = sin(y * 5.0 - uTime * 2.4 + uv.x * 4.0) * 0.035;
+  float s1 = fbm(vec2((uv.x + sway) * 9.5, y * 4.2 - uTime * uSpeed * 0.68));
+  float s2 = fbm(vec2((uv.x - sway * 0.6) * 20.0 + 2.7, y * 8.8 - uTime * uSpeed * 1.05));
+  float streams = smoothstep(0.26, 0.84, s1 * 0.6 + s2 * 0.4);
+
+  // Cresting whitewater foam at top lip & dense aerated splash foam at base
+  float lipFoam = smoothstep(0.24, 0.0, y) * (0.55 + 0.45 * s2);
+  float baseFoam = smoothstep(0.62, 1.0, y) * (0.65 + 0.35 * s1);
+  float mistBreak = smoothstep(0.18, 0.85, s2) * 0.25;
+
+  // Organic feathered side edges (no straight vertical cut lines)
+  float edgeNoise = (s1 - 0.5) * 0.16;
+  float edge = smoothstep(0.02, 0.22, uv.x + edgeNoise) * smoothstep(0.98, 0.78, uv.x + edgeNoise);
+  float vFade = smoothstep(0.0, 0.05, y) * smoothstep(1.0, 0.9, y);
+
+  // Sunlit top-left rim light + deep cool aquatic body
+  vec3 deepWater = vec3(0.16, 0.44, 0.70);
+  vec3 sunlitWater = vec3(0.45, 0.76, 0.96);
+  vec3 foamColor = vec3(0.95, 1.02, 1.12);
+
+  float sunMask = smoothstep(0.85, 0.15, uv.x) * smoothstep(0.9, 0.1, y);
+  vec3 waterCol = mix(deepWater, sunlitWater, sunMask * 0.65 + streams * 0.35);
+  float foamAmt = clamp(streams * 0.62 + lipFoam * 0.72 + baseFoam * 0.82 + mistBreak, 0.0, 1.0);
+  vec3 colr = mix(waterCol, foamColor, foamAmt);
+
+  float alpha = (0.36 + 0.48 * streams + lipFoam * 0.3 + baseFoam * 0.28) * edge * vFade * uDepthLayer;
+  gl_FragColor = vec4(colr, clamp(alpha, 0.0, 0.92));
 }
 `;
 
@@ -1031,45 +1065,90 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
   }
   addInstances(boxGeo, leafMat, bushCells, true, true);
 
-  // ---- Stepped 3-Tier Cascading Waterfall + Sunlit Cave Opening ----
+  // ---- Stepped 3-Tier Curved Cascading Waterfall + Falling Droplets & Mist ----
   const fallMats: THREE.ShaderMaterial[] = [];
   const makeFallTier = (w: number, h: number, x: number, y: number, z: number, rx: number, speed: number) => {
-    const mat = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uSpeed: { value: speed } },
+    const geo = new THREE.PlaneGeometry(w, h, 14, 24);
+    const matFront = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uSpeed: { value: speed }, uDepthLayer: { value: 1.0 } },
       vertexShader: FALL_VERT,
       fragmentShader: FALL_FRAG,
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h, 1, 12), mat);
-    m.position.set(x, y, z);
-    m.rotation.x = rx;
-    m.renderOrder = 3;
-    scene.add(m);
-    fallMats.push(mat);
-  };
-  makeFallTier(1.22, 2.55, -5.0, 2.15, -5.28, 0.08, 4.2);
-  makeFallTier(1.32, 2.25, -5.0, -0.05, -4.48, 0.12, 4.6);
-  makeFallTier(1.42, 2.05, -5.0, -1.95, -3.68, 0.14, 5.1);
+    const front = new THREE.Mesh(geo, matFront);
+    front.position.set(x, y, z);
+    front.rotation.x = rx;
+    front.renderOrder = 3;
+    scene.add(front);
+    fallMats.push(matFront);
 
-  const MIST_N = 28;
+    // Secondary slightly recessed veil for volumetric depth
+    const matBack = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uSpeed: { value: speed * 0.84 }, uDepthLayer: { value: 0.52 } },
+      vertexShader: FALL_VERT,
+      fragmentShader: FALL_FRAG,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const back = new THREE.Mesh(geo, matBack);
+    back.position.set(x, y - 0.04, z - 0.14);
+    back.rotation.x = rx * 0.85;
+    back.renderOrder = 2;
+    scene.add(back);
+    fallMats.push(matBack);
+  };
+  makeFallTier(1.38, 2.7, -5.0, 2.15, -5.42, 0.06, 4.0);
+  makeFallTier(1.48, 2.45, -5.0, -0.05, -4.62, 0.08, 4.5);
+  makeFallTier(1.6, 2.25, -5.0, -1.98, -3.82, 0.1, 5.0);
+
+  // Continuous falling waterfall droplets & plunge spray
+  const FALL_DROP_N = 56;
+  const fallDropPos = new Float32Array(FALL_DROP_N * 3);
+  const fallDrops = Array.from({ length: FALL_DROP_N }, (_, i) => ({
+    x: -5.0 + (rnd() - 0.5) * 1.15,
+    y: 3.1 - (i / FALL_DROP_N) * 6.0,
+    z: -5.2 + rnd() * 1.8,
+    vx: (rnd() - 0.5) * 0.35,
+    vy: -(2.4 + rnd() * 2.2),
+    vz: 0.35 + rnd() * 0.65,
+    tier: i % 3,
+  }));
+  const fallDropGeo = new THREE.BufferGeometry();
+  fallDropGeo.setAttribute("position", new THREE.BufferAttribute(fallDropPos, 3));
+  const fallDropMat = new THREE.PointsMaterial({
+    color: 0xdff4ff,
+    size: 0.11,
+    map: glowTex,
+    transparent: true,
+    opacity: 0.78,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const fallDropPoints = new THREE.Points(fallDropGeo, fallDropMat);
+  fallDropPoints.frustumCulled = false;
+  fallDropPoints.renderOrder = 4;
+  scene.add(fallDropPoints);
+
+  const MIST_N = 36;
   const mistPos = new Float32Array(MIST_N * 3);
   const mistData = Array.from({ length: MIST_N }, (_, i) => ({
-    x: -5.0 + ((i % 7) - 3) * 0.28 + (rnd() - 0.5) * 0.2,
-    y: -2.85 + rnd() * 0.6,
-    z: -3.45 + (rnd() - 0.5) * 0.5,
+    x: -5.0 + ((i % 9) - 4) * 0.24 + (rnd() - 0.5) * 0.22,
+    y: -2.88 + rnd() * 0.68,
+    z: -3.45 + (rnd() - 0.5) * 0.7,
     phase: rnd() * 6.28,
-    speed: 0.7 + rnd() * 0.8,
+    speed: 0.65 + rnd() * 0.75,
   }));
   const mistGeo = new THREE.BufferGeometry();
   mistGeo.setAttribute("position", new THREE.BufferAttribute(mistPos, 3));
   const mistMat = new THREE.PointsMaterial({
-    color: 0xd8f0ff,
-    size: 0.42,
+    color: 0xdcf2ff,
+    size: 0.48,
     map: glowTex,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.36,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
@@ -1845,6 +1924,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       sunLight.castShadow = false;
       dust.visible = false;
       mistPoints.visible = false;
+      fallDropPoints.visible = false;
       for (const r of rayMeshes) r.visible = false;
       renderer.setPixelRatio(Math.min(nativeDpr, 0.9));
     } else if (q === "balanced") {
@@ -1854,6 +1934,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       sunLight.castShadow = true;
       dust.visible = true;
       mistPoints.visible = true;
+      fallDropPoints.visible = true;
       for (const r of rayMeshes) r.visible = true;
       renderer.setPixelRatio(Math.min(nativeDpr, 1.5));
     } else {
@@ -1863,6 +1944,7 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
       sunLight.castShadow = true;
       dust.visible = true;
       mistPoints.visible = true;
+      fallDropPoints.visible = true;
       for (const r of rayMeshes) r.visible = true;
       renderer.setPixelRatio(Math.min(nativeDpr, 2));
     }
@@ -1991,6 +2073,30 @@ export function createMinecraftAgent(canvas: HTMLCanvasElement, options: AgentOp
         mistPos[i * 3 + 2] = m.z + Math.cos(t * m.speed + m.phase) * 0.2;
       }
       mistGeo.attributes.position.needsUpdate = true;
+    }
+
+    if (fallDropPoints.visible) {
+      for (let i = 0; i < FALL_DROP_N; i++) {
+        const d = fallDrops[i];
+        d.vy -= 5.8 * dt;
+        d.x += d.vx * dt;
+        d.y += d.vy * dt;
+        d.z += d.vz * dt;
+        if (d.y < -2.92) {
+          // Respawn smoothly at one of the 3 cascade lips
+          const tier = d.tier;
+          d.x = -5.0 + (Math.sin(t * 7.1 + i * 2.3) * 0.55);
+          d.y = tier === 0 ? 3.25 : tier === 1 ? 1.05 : -0.95;
+          d.z = tier === 0 ? -5.15 : tier === 1 ? -4.35 : -3.55;
+          d.vx = Math.cos(i * 1.7 + t) * 0.25;
+          d.vy = -(1.4 + (i % 5) * 0.35);
+          d.vz = 0.4 + (i % 4) * 0.14;
+        }
+        fallDropPos[i * 3] = d.x;
+        fallDropPos[i * 3 + 1] = d.y;
+        fallDropPos[i * 3 + 2] = d.z;
+      }
+      fallDropGeo.attributes.position.needsUpdate = true;
     }
 
     // Particles
